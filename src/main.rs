@@ -109,6 +109,42 @@ fn main() {
     }
 }
 
+/// How many times to attempt the initial association before giving up and
+/// letting the engine start offline. A dorm or office AP under load, or a slow
+/// DHCP server, routinely loses the first attempt; one failure shouldn't cost
+/// a reboot cycle.
+#[cfg(all(target_os = "espidf", any(feature = "max7219", feature = "tm1637")))]
+const JOIN_ATTEMPTS: u32 = 3;
+
+/// Backoff between boot-time join attempts.
+#[cfg(all(target_os = "espidf", any(feature = "max7219", feature = "tm1637")))]
+const JOIN_RETRY_DELAY: Duration = Duration::from_secs(2);
+
+/// How long to wait for the first NTP sync when the station is associated.
+#[cfg(all(target_os = "espidf", any(feature = "max7219", feature = "tm1637")))]
+const NTP_FIRST_SYNC_WAIT: Duration = Duration::from_secs(15);
+
+/// Try to associate a few times, returning whether we got a link. Failure is
+/// not fatal: the caller keeps the driver so the engine's reconnect path can
+/// carry on trying.
+#[cfg(all(target_os = "espidf", any(feature = "max7219", feature = "tm1637")))]
+fn join_with_retries(
+    wifi: &mut esp_idf_svc::wifi::BlockingWifi<esp_idf_svc::wifi::EspWifi<'static>>,
+) -> bool {
+    for attempt in 1..=JOIN_ATTEMPTS {
+        match wifi::join(wifi) {
+            Ok(()) => return true,
+            Err(e) => {
+                log::warn!("WiFi join attempt {}/{} failed: {}", attempt, JOIN_ATTEMPTS, e);
+                if attempt < JOIN_ATTEMPTS {
+                    std::thread::sleep(JOIN_RETRY_DELAY);
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Shared post-display startup: show banner, connect WiFi, sync NTP, run engine.
 /// Diverges after display initialization so both backends reuse this path.
 #[cfg(all(target_os = "espidf", any(feature = "max7219", feature = "tm1637")))]
@@ -123,8 +159,29 @@ fn run(
     use widget::{CancelToken, Widget};
 
     // Keep a partition handle for the engine so remote config updates can be
-    // persisted. wifi::connect consumes the original below.
+    // persisted. wifi::init consumes the original below.
     let engine_nvs = nvs_partition.clone();
+
+    // Apply the timezone before anything else can read the clock. This used to
+    // happen only after a successful NTP sync, which left a device with no
+    // network showing UTC even though its TZ was provisioned.
+    if let Err(e) = wifi::set_timezone(&cfg.tz) {
+        log::warn!("Timezone set failed: {}", e);
+    }
+
+    // Log the station MAC unconditionally, before any join attempt. On a
+    // network that authenticates by registered MAC you need this value
+    // *before* the device is allowed to associate, so it can't be something
+    // we only print once we're online.
+    match wifi::sta_mac() {
+        Ok(mac) => log::info!("Station MAC: {}", mac),
+        Err(e) => log::warn!("Could not read station MAC: {}", e),
+    }
+
+    match ota::running_partition_info() {
+        Ok(info) => log::info!("Firmware: {}", info),
+        Err(e) => log::warn!("Could not read OTA info: {}", e),
+    }
 
     // Show startup banner. Widgets that don't yet support the active display
     // type silently return Err — that's fine here; we ignore it.
@@ -153,23 +210,35 @@ fn run(
     let mut _sntp: Option<wifi::EspSntp> = None;
 
     let wifi_handle: Option<engine::SharedWifi> = if cfg.has_wifi_config() {
-        match wifi::connect(&cfg.wifi_ssid, &cfg.wifi_password, modem, sysloop, nvs_partition) {
-            Ok(w) => {
-                let ip = wifi::get_ip(&w).unwrap_or_else(|| "?.?.?.?".to_string());
-                log::info!("Connected: {}", ip);
-                {
+        match wifi::init(&cfg.wifi_ssid, &cfg.wifi_password, modem, sysloop, nvs_partition) {
+            Ok(mut w) => {
+                let joined = join_with_retries(&mut w);
+
+                if joined {
+                    let ip = wifi::get_ip(&w).unwrap_or_else(|| "?.?.?.?".to_string());
+                    log::info!("Connected: {}", ip);
                     let cancel = CancelToken::with_timeout(Duration::from_secs(3));
                     let mut status = widget::status::Status::new(&ip, Duration::from_secs(3));
                     let _ = status.run(&mut any_disp, &cancel);
+
+                    if let Some(ref host) = cfg.syslog_host {
+                        udp_log::enable_udp(host, &cfg.device_id);
+                    }
+                } else {
+                    log::warn!("WiFi join failed; starting engine offline");
+                    let cancel = CancelToken::with_timeout(Duration::from_secs(3));
+                    let mut status = widget::status::Status::new("NO WIFI", Duration::from_secs(3));
+                    let _ = status.run(&mut any_disp, &cancel);
                 }
 
-                if let Some(ref host) = cfg.syslog_host {
-                    udp_log::enable_udp(host, &cfg.device_id);
-                }
-
-                // Sync NTP — handle is stored at function scope so periodic
-                // re-sync keeps running for the life of the engine (#11).
-                _sntp = match wifi::sync_ntp(cfg.ntp_server.as_deref()) {
+                // Start SNTP either way. The handle is stored at function scope
+                // so periodic re-sync keeps running for the life of the engine
+                // (#11) — and starting it even without a link means a device
+                // that associates later, via the network thread's reconnect,
+                // still gets the right time without a reboot. Only wait for the
+                // first sync when there's actually a link to wait on.
+                let first_sync_wait = if joined { NTP_FIRST_SYNC_WAIT } else { Duration::ZERO };
+                _sntp = match wifi::sync_ntp(cfg.ntp_server.as_deref(), first_sync_wait) {
                     Ok(sntp) => Some(sntp),
                     Err(e) => {
                         log::warn!("NTP sync failed: {}", e);
@@ -177,21 +246,16 @@ fn run(
                     }
                 };
 
-                // Apply timezone after time sync
-                if let Err(e) = wifi::set_timezone(&cfg.tz) {
-                    log::warn!("Timezone set failed: {}", e);
-                }
-
-                // Log OTA partition info
-                match ota::running_partition_info() {
-                    Ok(info) => log::info!("Firmware: {}", info),
-                    Err(e) => log::warn!("Could not read OTA info: {}", e),
-                }
-
+                // Hand the driver to the engine even when the join failed. The
+                // network thread's reconnect path can then keep retrying in
+                // place, instead of the device sitting dead until the
+                // consecutive-failure reboot kicks in and starts over. This is
+                // also the seam a setup portal would take over at.
                 Some(Arc::new(Mutex::new(w)))
             }
             Err(e) => {
-                log::warn!("WiFi failed: {}", e);
+                // Driver creation failed, so there is no handle to retry with.
+                log::error!("WiFi unavailable: {}", e);
                 let cancel = CancelToken::with_timeout(Duration::from_secs(3));
                 let mut status = widget::status::Status::new("NO WIFI", Duration::from_secs(3));
                 let _ = status.run(&mut any_disp, &cancel);

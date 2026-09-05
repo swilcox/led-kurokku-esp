@@ -4,6 +4,8 @@
 # Required keys:
 device_id: kitchen-01
 wifi_ssid: MyNetwork
+# Required to be present, but may be empty for an open network (e.g. a campus
+# or IoT SSID that authenticates by registered MAC address): wifi_pass: ""
 wifi_pass: correcthorsebatterystaple
 server_url: http://192.168.1.100:8080
 tz: CST6CDT,M3.2.0,M11.1.0

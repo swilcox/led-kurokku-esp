@@ -70,6 +70,15 @@ pub struct ConfigUpdate {
     /// Maximum log level: "off", "error", "warn", "info", "debug", or "trace".
     #[serde(default)]
     pub log_level: Option<String>,
+    /// NTP server override (host or IP). Empty string reverts to ESP-IDF's
+    /// pool.ntp.org defaults. Persisted only — takes effect on next boot.
+    ///
+    /// Worth having on this channel because networks that block or hijack
+    /// outbound UDP 123 (common on university and corporate WiFi) leave a
+    /// device that polls fine but never gets the time. This fixes that without
+    /// physical access.
+    #[serde(default)]
+    pub ntp_server: Option<String>,
 }
 
 /// Full server response.

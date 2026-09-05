@@ -116,8 +116,14 @@ impl AppConfig {
     }
 
     /// Check if WiFi credentials are configured.
+    ///
+    /// Only the SSID is required. An empty password is a legitimate
+    /// configuration, not a missing one: open networks — common on the campus
+    /// and IoT SSIDs that authenticate by registered MAC address instead of a
+    /// shared key — have no password to store. Requiring one here would make a
+    /// correctly provisioned device refuse to even attempt the join.
     pub fn has_wifi_config(&self) -> bool {
-        !self.wifi_ssid.is_empty() && !self.wifi_password.is_empty()
+        !self.wifi_ssid.is_empty()
     }
 }
 

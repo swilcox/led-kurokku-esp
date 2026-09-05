@@ -2,7 +2,7 @@ use anyhow::Result;
 use esp_idf_svc::eventloop::EspSystemEventLoop;
 use esp_idf_svc::nvs::EspDefaultNvsPartition;
 pub use esp_idf_svc::sntp::EspSntp;
-use esp_idf_svc::wifi::{BlockingWifi, ClientConfiguration, Configuration, EspWifi};
+use esp_idf_svc::wifi::{AuthMethod, BlockingWifi, ClientConfiguration, Configuration, EspWifi};
 use log;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
@@ -26,8 +26,28 @@ pub fn take_ntp_sync() -> Option<u32> {
     }
 }
 
-/// Connect to WiFi as a station. Blocks until connected or fails.
-pub fn connect(
+/// Pick the authentication threshold for a station configuration.
+///
+/// ESP-IDF treats `auth_method` as the *minimum* mode it will associate with,
+/// so an empty password has to be paired with `AuthMethod::None`: the crate
+/// default of WPA2-Personal filters out exactly the network we're trying to
+/// join. Open SSIDs are common on campus and IoT networks, which authenticate
+/// by registered MAC address instead of a shared key.
+fn auth_for(password: &str) -> AuthMethod {
+    if password.is_empty() {
+        AuthMethod::None
+    } else {
+        AuthMethod::WPA2Personal
+    }
+}
+
+/// Create the WiFi driver, apply the station configuration, and start the
+/// radio — without associating. Call [`join`] to associate.
+///
+/// The split matters: a failed association must not destroy the driver. The
+/// caller keeps the handle and can retry in place (and, once a setup portal
+/// exists, hand it over) instead of rebooting to get a fresh one.
+pub fn init(
     ssid: &str,
     password: &str,
     modem: esp_idf_svc::hal::modem::Modem,
@@ -44,15 +64,26 @@ pub fn connect(
     wifi.set_configuration(&Configuration::Client(ClientConfiguration {
         ssid: ssid.try_into().map_err(|_| anyhow::anyhow!("SSID too long"))?,
         password: password.try_into().map_err(|_| anyhow::anyhow!("Password too long"))?,
+        auth_method: auth_for(password),
         ..Default::default()
     }))
     .map_err(|e| anyhow::anyhow!("WiFi config failed: {}", e))?;
 
     wifi.start().map_err(|e| anyhow::anyhow!("WiFi start failed: {}", e))?;
-    log::info!("WiFi started, connecting...");
+    log::info!(
+        "WiFi started: ssid={} ({})",
+        ssid,
+        if password.is_empty() { "open" } else { "psk" }
+    );
 
+    Ok(wifi)
+}
+
+/// Associate with the configured network and wait for an IP. Blocks until
+/// connected or fails; safe to call again after a failure.
+pub fn join(wifi: &mut BlockingWifi<EspWifi<'static>>) -> Result<()> {
     wifi.connect().map_err(|e| anyhow::anyhow!("WiFi connect failed: {}", e))?;
-    log::info!("WiFi connected, waiting for IP...");
+    log::info!("WiFi associated, waiting for IP...");
 
     wifi.wait_netif_up().map_err(|e| anyhow::anyhow!("WiFi netif up failed: {}", e))?;
 
@@ -63,7 +94,35 @@ pub fn connect(
         .map_err(|e| anyhow::anyhow!("Failed to get IP info: {}", e))?;
     log::info!("WiFi connected: IP={}", ip_info.ip);
 
-    Ok(wifi)
+    Ok(())
+}
+
+/// The station interface's MAC address, formatted `AA:BB:CC:DD:EE:FF`.
+///
+/// This is the address a network's device-registration portal wants. Read it
+/// explicitly rather than off whichever interface happens to be up: the ESP32
+/// derives the SoftAP MAC from the same base address with a different offset,
+/// so the two differ, and registering the AP address yields a device that
+/// silently never associates.
+///
+/// Backed by `esp_read_mac`, which reads eFuse — so this works before the WiFi
+/// driver has been created, which is exactly when you need it on a network
+/// that requires registration before association.
+pub fn sta_mac() -> Result<String> {
+    let mut mac = [0u8; 6];
+    let err = unsafe {
+        esp_idf_svc::sys::esp_read_mac(
+            mac.as_mut_ptr(),
+            esp_idf_svc::sys::esp_mac_type_t_ESP_MAC_WIFI_STA,
+        )
+    };
+    if err != esp_idf_svc::sys::ESP_OK {
+        anyhow::bail!("esp_read_mac failed: {}", err);
+    }
+    Ok(format!(
+        "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+    ))
 }
 
 /// Read the current AP signal strength (RSSI) in dBm, or None if the station
@@ -89,7 +148,7 @@ pub fn get_ip(wifi: &BlockingWifi<EspWifi<'static>>) -> Option<String> {
         .map(|info| format!("{}", info.ip))
 }
 
-/// Start SNTP and block until the first sync completes or a 15s timeout.
+/// Start SNTP and block up to `wait` for the first sync to complete.
 ///
 /// Returns the SNTP handle, which the caller **must keep alive for the lifetime
 /// of the program**: dropping it calls `sntp_stop()` and kills periodic re-sync
@@ -98,10 +157,12 @@ pub fn get_ip(wifi: &BlockingWifi<EspWifi<'static>>) -> Option<String> {
 /// A timeout is *not* fatal — the returned handle keeps polling in the
 /// background, so a device that boots before its NTP server is reachable will
 /// still sync once the network recovers, instead of staying on a wrong time
-/// until reboot.
+/// until reboot. Pass `Duration::ZERO` to skip the wait entirely, which is what
+/// you want when the station hasn't associated yet: there is nothing to wait
+/// for, and blocking would just leave the display dark.
 ///
 /// `ntp_server`, when set, overrides the primary pool server (NVS `ntp_server`).
-pub fn sync_ntp(ntp_server: Option<&str>) -> Result<EspSntp<'static>> {
+pub fn sync_ntp(ntp_server: Option<&str>, wait: Duration) -> Result<EspSntp<'static>> {
     use esp_idf_svc::sntp::{EspSntp, SntpConf};
 
     let mut conf = SntpConf::default();
@@ -124,12 +185,20 @@ pub fn sync_ntp(ntp_server: Option<&str>) -> Result<EspSntp<'static>> {
     })
     .map_err(|e| anyhow::anyhow!("SNTP init failed: {}", e))?;
 
+    if wait.is_zero() {
+        log::info!("NTP started; first sync will complete in the background");
+        return Ok(sntp);
+    }
+
     // Block until the first sync lands so the engine starts with correct time.
     let start = std::time::Instant::now();
     while sntp.get_sync_status() != esp_idf_svc::sntp::SyncStatus::Completed {
-        if start.elapsed() > Duration::from_secs(15) {
+        if start.elapsed() > wait {
             // Hand the still-running handle back so background re-sync continues.
-            log::warn!("NTP first sync not completed within 15s; continuing in background");
+            log::warn!(
+                "NTP first sync not completed within {}s; continuing in background",
+                wait.as_secs()
+            );
             return Ok(sntp);
         }
         std::thread::sleep(Duration::from_millis(100));

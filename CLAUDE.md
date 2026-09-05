@@ -29,12 +29,12 @@ cargo build --features tm1637    # 7-segment display
 
 ### NVS Configuration Keys
 
-All config is loaded from the `kurokku` NVS namespace on boot. Unset keys fall back to placeholder defaults in `src/config.rs` — the device will boot but refuse to join WiFi (`has_wifi_config()` returns false) until provisioned.
+All config is loaded from the `kurokku` NVS namespace on boot. Unset keys fall back to placeholder defaults in `src/config.rs` — the device will boot but refuse to join WiFi (`has_wifi_config()` returns false) until provisioned. Only `wifi_ssid` is required for that check: an empty `wifi_pass` is a valid configuration for open networks, not a missing one.
 
 | NVS Key | Type | Default | Description |
 |---------|------|---------|-------------|
 | `wifi_ssid` | string | (empty) | WiFi network name — required |
-| `wifi_pass` | string | (empty) | WiFi password — required |
+| `wifi_pass` | string | (empty) | WiFi password — required for secured networks; leave empty for open ones (the firmware then associates with `AuthMethod::None`) |
 | `server_url` | string | (empty) | Instruction server base URL — required |
 | `device_id` | string | `unprovisioned` | Device identifier for server API |
 | `tz` | string | `UTC0` | POSIX TZ string for local time |
@@ -133,7 +133,7 @@ Mirrors `led-kurokku-go`:
   - `raw_render` — dumb renderer: server sends pixel/segment data directly.
   - `status` — shows IP address, errors, startup messages. Pixel scrolls if > 32px; segment scrolls if > display length (250ms cadence).
 - **`udp_log`** — Optional UDP syslog (RFC5424). Composite logger wraps `EspLogger` (serial) + UDP sink. `init()` replaces `EspLogger::initialize_default()`. `enable_udp(host, device_id)` called after WiFi connects if `syslog_host` is configured. The target lives in a `RwLock<Option<…>>` so it can be retargeted at runtime via a remote `config` update; `disable_udp()` clears it. Fire-and-forget, non-blocking.
-- **`wifi`** — `connect()` blocks until WiFi + IP. `sync_ntp()` returns SNTP handle for periodic re-sync.
+- **`wifi`** — `init()` creates/configures/starts the station driver; `join()` associates and blocks until an IP arrives. Split so a failed association keeps the driver alive for retries instead of destroying it (`main.rs` retries `JOIN_ATTEMPTS` times, then hands the handle to the engine anyway so `reconnect_if_down` can keep trying in place). `auth_for()` picks `AuthMethod::None` for an empty password — ESP-IDF treats `auth_method` as a *minimum* mode, so the default of WPA2-Personal would filter out open networks. `sta_mac()` returns the station MAC as `AA:BB:…` via `esp_read_mac` (works before the driver exists; the SoftAP MAC differs, and registering that one on a MAC-authenticated network yields a device that never associates). `sync_ntp(server, wait)` returns the SNTP handle for periodic re-sync; `wait` is `ZERO` when there's no link so a failed join doesn't cost 15 blank seconds.
 
 ### Server API Contract
 
@@ -161,8 +161,9 @@ All top-level fields are optional. `brightness` (0-15) overrides display brightn
 - `syslog_host` — UDP syslog target as `host:port`. Empty string `""` disables syslog. Applied live via `udp_log::enable_udp`/`disable_udp`.
 - `tz` — POSIX TZ string. Applied live via `setenv`/`tzset`.
 - `log_level` — max log level (`off`/`error`/`warn`/`info`/`debug`/`trace`). Empty string is ignored; unrecognized values fall back to `info`. Applied live via `log::set_max_level`.
+- `ntp_server` — NTP server override (host or IP). Empty string `""` reverts to the pool.ntp.org defaults. **Persisted only — takes effect on next boot**, because lwIP's SNTP client stores the server name by pointer and the handle lives in `main()` for the life of the program. Exists for networks that block or hijack outbound UDP 123 (common on university and corporate WiFi), which otherwise leave a device that polls fine but never learns the time.
 
-Omitted keys are left unchanged. All keys are persisted to NVS so they survive reboot. The device deduplicates against the last-applied `config`, so the server can keep returning the same block on every poll without churning NVS flash (a write only happens when the value actually changes, and ESP-IDF NVS itself skips identical writes). This is the only way to change logging/timezone/log-level on a deployed device short of serial re-provisioning, since OTA replaces only the firmware image and preserves the NVS partition.
+Omitted keys are left unchanged. All keys are persisted to NVS so they survive reboot. The device deduplicates against the last-applied `config`, so the server can keep returning the same block on every poll without churning NVS flash (a write only happens when the value actually changes, and ESP-IDF NVS itself skips identical writes). This is the only way to change logging/timezone/log-level/NTP on a deployed device short of serial re-provisioning, since OTA replaces only the firmware image and preserves the NVS partition.
 
 #### Instruction Types
 
@@ -221,7 +222,7 @@ pub trait InstructionSource: Send {
 - OTA triggered by server instruction — engine shows "OTA..." then downloads/reboots
 - `EspError` doesn't impl `std::error::Error` — use `.map_err(|e| anyhow::anyhow!(...))` for `?` operator
 - ESP32-C3 SPI pins default: GPIO6 (SCLK), GPIO7 (MOSI), GPIO10 (CS) — adjust to match wiring
-- Startup sequence: display "LED クロック" (pixel) / "KUROKKU" (7-segment) → WiFi → show IP → NTP → engine
+- Startup sequence: TZ + station MAC + firmware version logged → display "LED クロック" (pixel) / "KUROKKU" (7-segment) → WiFi init/join (retried) → show IP → NTP → engine. The MAC is logged before any join attempt on purpose: MAC-registration networks need it *before* the device is allowed to associate.
 
 ## Dependencies
 

@@ -24,7 +24,8 @@ The device sends three query parameters on every poll:
 {
   "instruction": { ... },
   "brightness": 8,
-  "poll_interval_ms": 5000
+  "poll_interval_ms": 5000,
+  "config": { "tz": "CST6CDT,M3.2.0,M11.1.0" }
 }
 ```
 
@@ -35,8 +36,26 @@ All top-level fields are optional:
 | `instruction` | object | What to display (see below) |
 | `brightness` | integer (0-15) | Override display brightness |
 | `poll_interval_ms` | integer | How often the device should poll, in ms |
+| `config` | object | Persisted device settings (see below) |
 
 If no `instruction` is provided, the device keeps its current display. If the device has never received an instruction, it shows a clock.
+
+## Remote Configuration
+
+`config` updates settings the device stores in NVS, without re-provisioning it over a serial cable. It's applied alongside whatever `instruction` is showing and does **not** swap the active widget.
+
+| Key | Description | Applied |
+|-----|-------------|---------|
+| `syslog_host` | UDP syslog target as `host:port`. Empty string `""` disables syslog. | Immediately |
+| `tz` | POSIX TZ string, e.g. `CST6CDT,M3.2.0,M11.1.0`. Empty string ignored. | Immediately |
+| `log_level` | `off` / `error` / `warn` / `info` / `debug` / `trace`. Empty string ignored; unrecognized values fall back to `info`. | Immediately |
+| `ntp_server` | NTP server host or IP. Empty string `""` reverts to the `pool.ntp.org` defaults. | Next boot |
+
+Omitted keys are left unchanged. Every key is persisted, so changes survive a reboot — and survive OTA, which replaces only the firmware image.
+
+Send the same `config` block on every poll if you like: the device deduplicates against the last one it applied, so an unchanged block costs nothing.
+
+`ntp_server` is the one key that doesn't take effect until the device restarts. It exists for networks that block or redirect outbound UDP 123 — common on university and corporate WiFi — which otherwise leave a device that polls your server perfectly well but never learns what time it is. Most such networks publish their own NTP server.
 
 ## Instruction Types
 

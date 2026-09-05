@@ -21,7 +21,10 @@ Usage:
     ./tools/provision.py <device-name> [--port /dev/ttyUSB0]
 
 The device YAML file must define at minimum: device_id, wifi_ssid,
-wifi_pass, server_url, tz. Optional keys mirror AppConfig in src/config.rs.
+wifi_pass, server_url, tz. `wifi_pass` may be an empty string for an open
+network, but the key must still be present so a forgotten password is an
+error rather than a silent open-network join. Optional keys mirror
+AppConfig in src/config.rs.
 """
 
 from __future__ import annotations
@@ -59,7 +62,14 @@ SCHEMA = {
     "poll_ms":     ("poll_ms",     "i32"),
 }
 
-REQUIRED = ("wifi_ssid", "wifi_pass", "server_url", "device_id", "tz")
+REQUIRED = ("wifi_ssid", "server_url", "device_id", "tz")
+
+# `wifi_pass` is required to be *present* but is allowed to be empty: open
+# networks — campus and IoT SSIDs that authenticate by registered MAC address
+# instead of a shared key — have no password to store. Checking for presence
+# rather than truthiness keeps an accidentally omitted password an error,
+# while `wifi_pass: ""` stays an explicit, reviewable choice in the YAML.
+PRESENT_BUT_MAY_BE_EMPTY = ("wifi_pass",)
 
 
 def find_nvs_partition() -> tuple[int, int]:
@@ -87,8 +97,17 @@ def load_device(name: str) -> dict:
     with path.open() as f:
         data = yaml.safe_load(f) or {}
     missing = [k for k in REQUIRED if not data.get(k)]
+    missing += [k for k in PRESENT_BUT_MAY_BE_EMPTY if k not in data]
     if missing:
-        sys.exit(f"error: {path} missing required keys: {', '.join(missing)}")
+        sys.exit(
+            f"error: {path} missing required keys: {', '.join(sorted(missing))}\n"
+            '       for an open network, set an empty password explicitly: wifi_pass: ""'
+        )
+    # `wifi_pass:` with no value parses as None, which build_nvs_csv would skip
+    # entirely. Normalize it so the key is always written.
+    for key in PRESENT_BUT_MAY_BE_EMPTY:
+        if data.get(key) is None:
+            data[key] = ""
     return data
 
 
@@ -151,7 +170,10 @@ def main() -> int:
     # Redact passwords when echoing
     for line in csv_body.splitlines():
         if line.startswith("wifi_pass,"):
-            print("wifi_pass,data,string,\"***\"")
+            # Don't mask an empty password into something that looks set —
+            # "open network" is exactly what an operator needs to see here.
+            masked = '""  (open network)' if line.endswith('""') else '"***"'
+            print(f"wifi_pass,data,string,{masked}")
         else:
             print(line)
     print("---------------")

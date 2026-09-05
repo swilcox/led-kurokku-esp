@@ -260,6 +260,22 @@ impl Engine {
             }
         }
 
+        if let Some(server) = update.ntp_server.as_deref() {
+            let value = if server.is_empty() { None } else { Some(server) };
+            match crate::config::persist_str_opt(&mut nvs, "ntp_server", value) {
+                // Not applied live: lwIP's SNTP client stores the server name by
+                // pointer rather than copying it, and the handle lives in main()
+                // for the life of the program (#11), so retargeting it at runtime
+                // is more machinery than this earns. A reboot is cheap here — the
+                // device is by definition already failing to get the time.
+                Ok(()) => log::info!(
+                    "Config update: ntp_server = {}; applies on next boot",
+                    value.unwrap_or("(pool defaults)")
+                ),
+                Err(e) => log::error!("Config update: persist ntp_server failed: {}", e),
+            }
+        }
+
         if let Some(level) = update.log_level.as_deref() {
             if !level.is_empty() {
                 if let Err(e) = crate::config::persist_str_opt(&mut nvs, "log_level", Some(level)) {
