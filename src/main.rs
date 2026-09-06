@@ -110,11 +110,18 @@ fn main() {
 }
 
 /// How many times to attempt the initial association before giving up and
-/// letting the engine start offline. A dorm or office AP under load, or a slow
-/// DHCP server, routinely loses the first attempt; one failure shouldn't cost
-/// a reboot cycle.
+/// letting the engine start offline. A busy AP or a slow DHCP server routinely
+/// loses the first attempt; one failure shouldn't cost a reboot cycle.
+///
+/// Deliberately only two. A failed `connect()` costs ~19s (measured:
+/// `ESP_ERR_TIMEOUT` from `BlockingWifi`'s internal timeout), and every second
+/// of that is dead time before the clock appears. The expensive failure — the
+/// SSID isn't there at all — is also the one where retrying is useless, since
+/// attempts 2 and 3 time out identically. Transient failures that a retry
+/// actually fixes tend to fail fast. Two attempts buys the useful case without
+/// making the hopeless case take a full minute.
 #[cfg(all(target_os = "espidf", any(feature = "max7219", feature = "tm1637")))]
-const JOIN_ATTEMPTS: u32 = 3;
+const JOIN_ATTEMPTS: u32 = 2;
 
 /// Backoff between boot-time join attempts.
 #[cfg(all(target_os = "espidf", any(feature = "max7219", feature = "tm1637")))]
@@ -212,6 +219,17 @@ fn run(
     let wifi_handle: Option<engine::SharedWifi> = if cfg.has_wifi_config() {
         match wifi::init(&cfg.wifi_ssid, &cfg.wifi_password, modem, sysloop, nvs_partition) {
             Ok(mut w) => {
+                // Paint a marker before associating. Each failed attempt costs
+                // ~19s inside esp-idf, and the display thread doesn't exist
+                // yet, so without this the panel sits on the last banner frame
+                // for the whole join and looks hung. Duration::ZERO makes
+                // Status blit once and return rather than blocking.
+                {
+                    let cancel = CancelToken::new();
+                    let mut status = widget::status::Status::new("WIFI", Duration::ZERO);
+                    let _ = status.run(&mut any_disp, &cancel);
+                }
+
                 let joined = join_with_retries(&mut w);
 
                 if joined {
