@@ -50,6 +50,7 @@ Firmware binaries are generic — no WiFi credentials or device IDs are baked in
 
 ## Documentation
 
+- **[Pre-built Device Setup](SETUP.md)**: got a Kurokku that's already flashed? Start here: provisioning, server, OTA. No Rust toolchain needed.
 - **[Setup Guide](docs/setup.md)** — Everything you need from zero to a working device: software prerequisites, hardware shopping list, wiring, configuration, building, and flashing.
 - **[Server API](docs/server-api.md)** — How to send instructions to the device (clock, messages, animations, raw pixels, OTA updates).
 
