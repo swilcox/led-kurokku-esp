@@ -1,3 +1,7 @@
 [toolchain]
-channel = "nightly"
+# Pinned: nightly-2026-10-21 bundles libc 0.2.191, whose espidf `stat`
+# struct no longer has st_atime/st_mtime/st_ctime, so build-std fails to
+# compile std for riscv32imc-esp-espidf. Tracking: rust-lang/rust#164555.
+# Bump once a fixed libc lands in nightly.
+channel = "nightly-2026-09-01"
 components = ["rust-src"]

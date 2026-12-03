@@ -35,9 +35,20 @@ jobs:
             git wget flex bison gperf python3 python3-pip python3-venv \
             cmake ninja-build ccache libffi-dev libssl-dev dfu-util libusb-1.0-0
 
-      - name: Install Rust nightly with rust-src
-        uses: dtolnay/rust-toolchain@nightly
+      # The nightly is pinned in rust-toolchain.toml (floating nightly broke
+      # build-std for espidf, rust-lang/rust#164555). Read it from there so CI
+      # and local builds can't drift apart.
+      - name: Read pinned toolchain
+        id: toolchain
+        run: |
+          channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+          echo "Pinned toolchain: $channel"
+
+      - name: Install pinned Rust nightly with rust-src
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
           components: rust-src
           targets: riscv32imc-unknown-none-elf
 

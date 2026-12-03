@@ -13,7 +13,9 @@ build-release:
     #!/usr/bin/env bash
     shopt -s nullglob
     _sync() {
-        for dir in target/riscv32imc-esp-espidf/release/build/esp-idf-sys-*/out; do
+        # Older cargo: build/esp-idf-sys-<hash>/out. Newer: build/esp-idf-sys/<hash>/out.
+        for dir in target/riscv32imc-esp-espidf/release/build/esp-idf-sys-*/out \
+                   target/riscv32imc-esp-espidf/release/build/esp-idf-sys/*/out; do
             cp -f partitions.csv "$dir/"
         done
     }

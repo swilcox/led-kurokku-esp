@@ -12,7 +12,7 @@ Single display per device, selected via cargo feature.
 
 ## Build
 
-Requires nightly Rust toolchain with `rust-src` component (configured in `rust-toolchain.toml`). Uses `ldproxy` linker and `build-std` for `riscv32imc-esp-espidf` target (configured in `.cargo/config.toml`).
+Requires a nightly Rust toolchain with the `rust-src` component, **pinned to `nightly-2026-09-01`** in `rust-toolchain.toml`. Floating nightly is broken for espidf build-std, see rust-lang/rust#164555. CI reads the same pin. Uses `ldproxy` linker and `build-std` for `riscv32imc-esp-espidf` target (configured in `.cargo/config.toml`).
 
 Firmware binaries are **generic**: no WiFi credentials, server URLs, or device IDs are baked into the `.bin`. All per-device config lives in NVS and is provisioned via `tools/provision.py` before first boot. This keeps a single signed OTA image safely distributable across every device on the fleet.
 
@@ -66,7 +66,7 @@ The provisioning script reads the YAML, generates an NVS partition image with `n
 ### Build Tooling Files
 
 - **`Justfile`** — build recipes; run `just` to list available commands
-- **`rust-toolchain.toml`** — pins nightly channel, includes `rust-src` component
+- **`rust-toolchain.toml`** — pins the nightly date (see above), includes `rust-src` component
 - **`.cargo/config.toml`** — sets target to `riscv32imc-esp-espidf`, configures `ldproxy` linker, `build-std`, and `ESP_IDF_SDKCONFIG_DEFAULTS`
 - **`sdkconfig.defaults`** — ESP-IDF Kconfig overrides: 8KB main task stack, 1000Hz FreeRTOS tick (1ms sleep granularity), 4MB flash, custom partition table (`partitions.csv`), full TLS certificate bundle for HTTPS OTA
 - **`build.rs`** — exports `KUROKKU_GIT_HASH` (short hash + `-dirty` suffix if tree is modified) so firmware can report its version to the server

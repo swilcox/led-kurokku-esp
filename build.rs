@@ -40,17 +40,29 @@ fn main() {
         let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
         let out_dir = std::env::var("OUT_DIR").unwrap();
         let src = std::path::Path::new(&manifest_dir).join("partitions.csv");
-        // OUT_DIR = .../build/<pkg-hash>/out — navigate up two levels to build/
-        if let Some(build_dir) = std::path::Path::new(&out_dir).parent().and_then(|p| p.parent()) {
-            if let Ok(entries) = std::fs::read_dir(build_dir) {
-                for entry in entries.flatten() {
-                    if entry.file_name().to_string_lossy().starts_with("esp-idf-sys-") {
-                        let dest = entry.path().join("out").join("partitions.csv");
-                        if dest.parent().map(|p| p.is_dir()).unwrap_or(false) {
-                            let _ = std::fs::copy(&src, &dest);
-                        }
+        // OUT_DIR is .../build/<pkg>-<hash>/out (older cargo) or
+        // .../build/<pkg>/<hash>/out (newer cargo). Walk up to build/ and
+        // mirror into esp-idf-sys's out/ dir under either layout.
+        let out = std::path::Path::new(&out_dir);
+        let build_dir = out
+            .ancestors()
+            .find(|p| p.file_name().is_some_and(|n| n == "build"));
+        let mut targets = Vec::new();
+        if let Some(build_dir) = build_dir {
+            for entry in std::fs::read_dir(build_dir).into_iter().flatten().flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with("esp-idf-sys-") {
+                    targets.push(entry.path().join("out"));
+                } else if name == "esp-idf-sys" {
+                    for sub in std::fs::read_dir(entry.path()).into_iter().flatten().flatten() {
+                        targets.push(sub.path().join("out"));
                     }
                 }
+            }
+        }
+        for dir in targets {
+            if dir.is_dir() {
+                let _ = std::fs::copy(&src, dir.join("partitions.csv"));
             }
         }
         println!("cargo:rerun-if-changed=partitions.csv");
