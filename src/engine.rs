@@ -320,67 +320,79 @@ fn network_loop(
     };
     let mut last_telemetry = Instant::now();
 
+    // No WiFi handle means esp_netif/lwIP were never initialized (no
+    // credentials provisioned, or the driver failed to start). Any socket
+    // call then trips lwIP's "Invalid mbox" assert in tcpip_send_msg_wait_sem
+    // and panics the chip into a boot loop. Skip polling entirely and let the
+    // display thread keep showing the clock.
+    let online = wifi.is_some();
+    if !online {
+        log::warn!("No network interface; instruction polling disabled until provisioned");
+    }
+
     loop {
-        match source.next_instruction() {
-            Ok(Some(resp)) => {
-                consecutive_failures = 0;
-                let mut state = shared.lock().unwrap();
+        if online {
+            match source.next_instruction() {
+                Ok(Some(resp)) => {
+                    consecutive_failures = 0;
+                    let mut state = shared.lock().unwrap();
 
-                if let Some(instruction) = resp.instruction {
-                    let changed = last_served.as_ref() != Some(&instruction);
-                    if changed {
-                        log::info!("Instruction changed: {:?}", instruction);
-                        state.pending_instruction = Some(instruction.clone());
-                        // Wake the active widget so the display loop can
-                        // pick up the new instruction.
-                        state.current_cancel.cancel();
-                        last_served = Some(instruction);
-                    }
-                }
-
-                if let Some(brightness) = resp.brightness {
-                    state.pending_brightness = Some(brightness);
-                }
-
-                if let Some(config) = resp.config {
-                    // Dedup so we don't rewrite NVS every poll — the server is
-                    // expected to keep returning the current desired config.
-                    if last_config.as_ref() != Some(&config) {
-                        log::info!("Config update received: {:?}", config);
-                        state.pending_config = Some(config.clone());
-                        last_config = Some(config);
-                    }
-                }
-            }
-            Ok(None) => {
-                consecutive_failures = 0;
-            }
-            Err(e) => {
-                consecutive_failures += 1;
-                log::warn!(
-                    "Instruction fetch failed ({}/{}): {}",
-                    consecutive_failures, MAX_CONSECUTIVE_FAILURES, e
-                );
-
-                // If WiFi dropped (router rebooted, AP out of range), reconnect
-                // here so we recover in one poll interval instead of waiting
-                // for the MAX_CONSECUTIVE_FAILURES reboot escape hatch. If the
-                // reconnect itself fails we just keep counting toward reboot.
-                if let Some(ref wifi) = wifi {
-                    let mut guard = wifi.lock().unwrap();
-                    match crate::wifi::reconnect_if_down(&mut guard) {
-                        Ok(true) => {
-                            log::info!("WiFi restored — resetting failure counter");
-                            consecutive_failures = 0;
+                    if let Some(instruction) = resp.instruction {
+                        let changed = last_served.as_ref() != Some(&instruction);
+                        if changed {
+                            log::info!("Instruction changed: {:?}", instruction);
+                            state.pending_instruction = Some(instruction.clone());
+                            // Wake the active widget so the display loop can
+                            // pick up the new instruction.
+                            state.current_cancel.cancel();
+                            last_served = Some(instruction);
                         }
-                        Ok(false) => {} // still connected, poll failure was something else
-                        Err(e) => log::warn!("Reconnect attempt failed: {}", e),
+                    }
+
+                    if let Some(brightness) = resp.brightness {
+                        state.pending_brightness = Some(brightness);
+                    }
+
+                    if let Some(config) = resp.config {
+                        // Dedup so we don't rewrite NVS every poll — the server is
+                        // expected to keep returning the current desired config.
+                        if last_config.as_ref() != Some(&config) {
+                            log::info!("Config update received: {:?}", config);
+                            state.pending_config = Some(config.clone());
+                            last_config = Some(config);
+                        }
                     }
                 }
+                Ok(None) => {
+                    consecutive_failures = 0;
+                }
+                Err(e) => {
+                    consecutive_failures += 1;
+                    log::warn!(
+                        "Instruction fetch failed ({}/{}): {}",
+                        consecutive_failures, MAX_CONSECUTIVE_FAILURES, e
+                    );
 
-                if consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
-                    log::error!("Too many consecutive failures, rebooting...");
-                    unsafe { esp_idf_svc::sys::esp_restart(); }
+                    // If WiFi dropped (router rebooted, AP out of range), reconnect
+                    // here so we recover in one poll interval instead of waiting
+                    // for the MAX_CONSECUTIVE_FAILURES reboot escape hatch. If the
+                    // reconnect itself fails we just keep counting toward reboot.
+                    if let Some(ref wifi) = wifi {
+                        let mut guard = wifi.lock().unwrap();
+                        match crate::wifi::reconnect_if_down(&mut guard) {
+                            Ok(true) => {
+                                log::info!("WiFi restored — resetting failure counter");
+                                consecutive_failures = 0;
+                            }
+                            Ok(false) => {} // still connected, poll failure was something else
+                            Err(e) => log::warn!("Reconnect attempt failed: {}", e),
+                        }
+                    }
+
+                    if consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
+                        log::error!("Too many consecutive failures, rebooting...");
+                        unsafe { esp_idf_svc::sys::esp_restart(); }
+                    }
                 }
             }
         }
