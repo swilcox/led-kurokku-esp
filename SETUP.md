@@ -241,7 +241,7 @@ update, queue an OTA from the admin UI's device page, or via the API:
 ```bash
 curl -X POST http://<server>:8080/api/v1/admin/devices/my-kurokku/ota \
   -H 'Content-Type: application/json' \
-  -d '{"url": "https://github.com/swilcox/led-kurokku-esp/releases/download/v0.5.0/kurokku-max7219-0.5.0.bin"}'
+  -d '{"url": "https://github.com/swilcox/led-kurokku-esp/releases/download/v0.5.1/kurokku-max7219-0.5.1.bin"}'
 ```
 
 On its next poll the device shows `OTA...`, downloads the image (HTTPS and
@@ -254,7 +254,7 @@ then erase the OTA boot record so the bootloader picks that slot (settings in
 NVS are untouched):
 
 ```bash
-espflash write-bin 0x20000 kurokku-max7219-0.5.0.bin
+espflash write-bin 0x20000 kurokku-max7219-0.5.1.bin
 espflash erase-region 0xf000 0x2000
 ```
 
